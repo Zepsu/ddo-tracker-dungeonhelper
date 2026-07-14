@@ -35,7 +35,7 @@ Local run history still works if you skip this; only website progress / sync req
 
 ## Install (release zip)
 
-**Latest download:** [github.com/settoloki/DungeonTracker/releases/latest](https://github.com/settoloki/DungeonTracker/releases/latest)
+**Latest download:** [github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest](https://github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest)
 
 1. Close Dungeon Helper.
 2. Download `DungeonTracker-*.zip` from that Releases page (or a specific version tag).
@@ -85,3 +85,4 @@ The project deploys `DungeonTracker.dll`, deps, and `quests.json` into this plug
 ## License
 
 All rights reserved unless otherwise noted by the author. Provided as beta software — use at your own risk.
+
