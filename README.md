@@ -19,35 +19,52 @@
 ## Requirements
 
 - Windows x64
-- [.NET 8](https://dotnet.microsoft.com/download/dotnet/8.0) runtime (for building; Dungeon Helper hosts plugins)
-- [Dungeon Helper](https://dungeonhelper.com/) with VoK.Sdk-compatible plugin support
+- [Dungeon Helper 4+](https://dungeonhelper.com/) (includes .NET 8 — you do not need to install the runtime separately)
+- DDO **64-bit** client running in **windowed** mode
 - A free account on **[DDO Quest Tracker](https://ddotracker.zepsu.com/)** if you want cloud sync (local tracking works without it)
 
-## Create a DDO Tracker account
+## 1. Set up Dungeon Helper
 
-Cloud sync needs a website account:
+Follow the official install guide on **[https://dungeonhelper.com/](https://dungeonhelper.com/)**:
+
+1. Download the latest **Dungeon Helper 4** release from the site and install it.
+   - If you previously used DH 3 or earlier, uninstall it and remove old plugin folders first.
+2. Run Dungeon Helper **as Administrator** (required for DH 4+).
+3. Set DDO to **windowed** mode and use the **64-bit** client.
+4. Start **Dungeon Helper before** you launch DDO the first time after installing DH.
+
+Official troubleshooting tips (overlay missing, VC++ redistributable, etc.) are on the [Dungeon Helper home page](https://dungeonhelper.com/).
+
+## 2. Install Dungeon Tracker
+
+**Latest download:** [github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest](https://github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest)
+
+### Option A — Add plugin from zip (recommended)
+
+1. Download `DungeonTracker-*.zip` from the Releases page (keep it zipped).
+2. In Dungeon Helper, use **Add plugin** / install from **zip file** and select that zip.
+3. Enable/load **Dungeon Tracker**.
+4. Restart Dungeon Helper if prompted.
+
+### Option B — Manual install
+
+1. Close Dungeon Helper.
+2. Download `DungeonTracker-*.zip` and extract it so you have a folder named `DungeonTracker` containing `DungeonTracker.dll`.
+3. Copy that folder to:
+
+   `%AppData%\Dungeon Helper\plugins\DungeonTracker`
+
+4. Start Dungeon Helper and enable/load **Dungeon Tracker**.
+
+Do **not** copy someone else’s `ddotracker-settings.json` or `quest-history.json`.
+
+## 3. Create a DDO Tracker account (optional, for cloud sync)
 
 1. Open **[https://ddotracker.zepsu.com/](https://ddotracker.zepsu.com/)** and register / sign up.
 2. Add your DDO character(s) on the site (name, server, classes, etc.).
 3. In the plugin, open **DDO Tracker** settings, sign in with that account, and select the matching website character.
 
 Local run history still works if you skip this; only website progress / sync requires registration.
-
-## Install (release zip)
-
-**Latest download:** [github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest](https://github.com/Zepsu/ddo-tracker-dungeonhelper/releases/latest)
-
-1. Close Dungeon Helper.
-2. Download `DungeonTracker-*.zip` from that Releases page (or a specific version tag).
-3. Extract so you have a folder named `DungeonTracker` containing `DungeonTracker.dll`.
-4. Copy that folder to:
-
-   `%AppData%\Dungeon Helper\plugins\DungeonTracker`
-
-5. Start Dungeon Helper and enable/load **Dungeon Tracker**.
-6. (Optional) Register at [ddotracker.zepsu.com](https://ddotracker.zepsu.com/), then sign in from the plugin to sync completions.
-
-Do **not** copy someone else’s `ddotracker-settings.json` or `quest-history.json`.
 
 ## Releasing (maintainers)
 
