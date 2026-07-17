@@ -38,6 +38,7 @@ partial class IngameUI
         lblXpValue = new Label();
         lblElapsedValue = new Label();
         pnlContent = new Panel();
+        pnlConfigure = new Panel();
         pnlDebug = new Panel();
         txtDebug = new TextBox();
         lblDebugCaption = new Label();
@@ -49,6 +50,7 @@ partial class IngameUI
         colDifficulty = new ColumnHeader();
         colDuration = new ColumnHeader();
         colXp = new ColumnHeader();
+        colReaperXp = new ColumnHeader();
         colXpPerMin = new ColumnHeader();
         pnlCloud = new Panel();
         lblCloudStatus = new Label();
@@ -62,6 +64,7 @@ partial class IngameUI
         pnlActiveRun.SuspendLayout();
         pnlCloud.SuspendLayout();
         pnlContent.SuspendLayout();
+        pnlConfigure.SuspendLayout();
         pnlDebug.SuspendLayout();
         pnlHistory.SuspendLayout();
         pnlFooter.SuspendLayout();
@@ -176,14 +179,22 @@ partial class IngameUI
         btnCloudConfigure.Size = new Size(108, 23);
         btnCloudConfigure.TabIndex = 2;
         btnCloudConfigure.Text = "Configure…";
-        btnCloudConfigure.UseVisualStyleBackColor = true;
         btnCloudConfigure.Click += btnCloudConfigure_Click;
+        UiTheme.StyleButton(btnCloudConfigure);
 
+        pnlContent.Controls.Add(pnlConfigure);
         pnlContent.Controls.Add(pnlDebug);
         pnlContent.Controls.Add(pnlHistory);
         pnlContent.Dock = DockStyle.Fill;
         pnlContent.Name = "pnlContent";
         pnlContent.TabIndex = 4;
+
+        pnlConfigure.Dock = DockStyle.Fill;
+        pnlConfigure.Name = "pnlConfigure";
+        pnlConfigure.Padding = new Padding(0);
+        pnlConfigure.TabIndex = 7;
+        pnlConfigure.Visible = false;
+        pnlConfigure.BackColor = Color.FromArgb(28, 32, 40);
 
         pnlDebug.Controls.Add(txtDebug);
         pnlDebug.Controls.Add(lblDebugCaption);
@@ -230,7 +241,7 @@ partial class IngameUI
         lblHistory.Text = "Completed Runs";
 
         lvHistory.BorderStyle = BorderStyle.FixedSingle;
-        lvHistory.Columns.AddRange(new[] { colQuest, colLevel, colDifficulty, colDuration, colXp, colXpPerMin });
+        lvHistory.Columns.AddRange(new[] { colQuest, colLevel, colDifficulty, colDuration, colXp, colReaperXp, colXpPerMin });
         lvHistory.Dock = DockStyle.Fill;
         lvHistory.FullRowSelect = true;
         lvHistory.GridLines = true;
@@ -241,17 +252,19 @@ partial class IngameUI
         lvHistory.View = View.Details;
 
         colQuest.Text = "Area";
-        colQuest.Width = 145;
+        colQuest.Width = 130;
         colLevel.Text = "Lvl";
         colLevel.Width = 52;
         colDifficulty.Text = "Diff";
         colDifficulty.Width = 55;
         colDuration.Text = "Time";
-        colDuration.Width = 55;
+        colDuration.Width = 50;
         colXp.Text = "XP";
         colXp.Width = 70;
+        colReaperXp.Text = "Reaper";
+        colReaperXp.Width = 58;
         colXpPerMin.Text = "XP/min";
-        colXpPerMin.Width = 60;
+        colXpPerMin.Width = 55;
 
         pnlFooter.Controls.Add(btnClearHistory);
         pnlFooter.Controls.Add(btnStopTracking);
@@ -267,17 +280,17 @@ partial class IngameUI
         btnToggleDebug.Size = new Size(95, 23);
         btnToggleDebug.TabIndex = 0;
         btnToggleDebug.Text = "Show Debug";
-        btnToggleDebug.UseVisualStyleBackColor = true;
         btnToggleDebug.Click += btnToggleDebug_Click;
+        UiTheme.StyleButton(btnToggleDebug);
 
         btnStopTracking.Location = new Point(113, 6);
         btnStopTracking.Name = "btnStopTracking";
         btnStopTracking.Size = new Size(105, 23);
         btnStopTracking.TabIndex = 1;
         btnStopTracking.Text = "Stop Tracking";
-        btnStopTracking.UseVisualStyleBackColor = true;
         btnStopTracking.Enabled = false;
         btnStopTracking.Click += btnStopTracking_Click;
+        UiTheme.StyleButton(btnStopTracking);
 
         btnClearHistory.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         btnClearHistory.Location = new Point(433, 6);
@@ -285,8 +298,8 @@ partial class IngameUI
         btnClearHistory.Size = new Size(75, 23);
         btnClearHistory.TabIndex = 2;
         btnClearHistory.Text = "Clear";
-        btnClearHistory.UseVisualStyleBackColor = true;
         btnClearHistory.Click += btnClearHistory_Click;
+        UiTheme.StyleButton(btnClearHistory);
 
         AutoScaleDimensions = new SizeF(7F, 15F);
         AutoScaleMode = AutoScaleMode.Font;
@@ -312,6 +325,7 @@ partial class IngameUI
         pnlCloud.ResumeLayout(false);
         pnlCloud.PerformLayout();
         pnlContent.ResumeLayout(false);
+        pnlConfigure.ResumeLayout(false);
         pnlDebug.ResumeLayout(false);
         pnlDebug.PerformLayout();
         pnlHistory.ResumeLayout(false);
@@ -333,6 +347,7 @@ partial class IngameUI
     private ComboBox cmbCloudCharacter;
     private Button btnCloudConfigure;
     private Panel pnlContent;
+    private Panel pnlConfigure;
     private Panel pnlDebug;
     private Label lblDebugCaption;
     private TextBox txtDebug;
@@ -344,6 +359,7 @@ partial class IngameUI
     private ColumnHeader colDifficulty;
     private ColumnHeader colDuration;
     private ColumnHeader colXp;
+    private ColumnHeader colReaperXp;
     private ColumnHeader colXpPerMin;
     private Panel pnlFooter;
     private Button btnToggleDebug;

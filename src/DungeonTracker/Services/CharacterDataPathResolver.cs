@@ -36,7 +36,8 @@ public sealed class CharacterDataPathResolver
             return null;
 
         var characterName = _provider.GetCurrentCharacterName();
-        if (string.IsNullOrWhiteSpace(characterName))
+        if (string.IsNullOrWhiteSpace(characterName)
+            || !GameCharacterDiscovery.IsPlausibleCharacterName(characterName))
             return null;
 
         var accountId = _provider.GetSubscriptionKeyHash(_plugin);

@@ -12,12 +12,22 @@ public sealed class DdoTrackerSyncService : IDisposable
     private readonly IPlugin? _plugin;
     private readonly string _pluginFolder;
     private readonly DevelopmentLog _devLog;
+    private readonly LiveSheetBuilder _liveSheet;
     private readonly object _lock = new();
     private readonly SemaphoreSlim _flushGate = new(1, 1);
+    private readonly SemaphoreSlim _characterSyncGate = new(1, 1);
+    private readonly SemaphoreSlim _livePushGate = new(1, 1);
     private readonly List<DdoTrackerCharacter> _characters = new();
     private QuestCatalog? _questCatalog;
     private bool _busy;
     private string _statusMessage = "DDO Tracker: signed out";
+    private bool _liveSnapshotEnabled;
+    private bool _livePromoteEnabled;
+    private CancellationTokenSource? _liveDebounceCts;
+    private string? _lastLivePushJson;
+    private DateTime? _lastLivePushAtUtc;
+    private string? _lastLivePushOutcome;
+    private static readonly TimeSpan LiveDebounceDelay = TimeSpan.FromMilliseconds(1500);
 
     public event Action? StateChanged;
 
@@ -34,12 +44,15 @@ public sealed class DdoTrackerSyncService : IDisposable
         _devLog.SwitchTo(pluginFolder);
         _settings = new DdoTrackerSettingsStore(pluginFolder);
         _api = new DdoTrackerApiClient();
+        _liveSheet = new LiveSheetBuilder(provider, _devLog);
 
         var snapshot = _settings.Snapshot;
         _api.SetBearerToken(snapshot.Token);
         _statusMessage = string.IsNullOrWhiteSpace(snapshot.Token)
             ? "DDO Tracker: signed out"
             : $"DDO Tracker: signed in as {snapshot.Email ?? "account"}";
+
+        AttachLiveSheetEvents();
     }
 
     public void AttachQuestCatalog(QuestCatalog catalog) => _questCatalog = catalog;
@@ -107,31 +120,32 @@ public sealed class DdoTrackerSyncService : IDisposable
         }
     }
 
-    public async Task LoginAsync(string email, string password)
+    public async Task LoginAsync(string identifier, string password)
     {
         SetBusy(true);
         try
         {
-            var login = await _api.LoginAsync(email, password).ConfigureAwait(false);
+            var login = await _api.LoginAsync(identifier, password).ConfigureAwait(false);
             _api.SetBearerToken(login.Token);
 
             var display = login.User?.DisplayName
                 ?? login.User?.Name
                 ?? login.User?.Email
-                ?? email;
+                ?? identifier;
 
             _settings.Update(settings =>
             {
                 settings.Token = login.Token;
-                settings.Email = login.User?.Email ?? email.Trim();
+                settings.Email = login.User?.Email
+                    ?? (identifier.Contains('@', StringComparison.Ordinal) ? identifier.Trim() : settings.Email);
                 settings.UserName = display;
             });
 
             await RefreshSessionAsync(syncCharacters: true).ConfigureAwait(false);
             await RefreshQuestCatalogAsync().ConfigureAwait(false);
             await FlushPendingAsync().ConfigureAwait(false);
-            SetStatus($"DDO Tracker: signed in as {_settings.Snapshot.Email}");
-            _devLog.Log("DdoTracker", $"Logged in as {_settings.Snapshot.Email}");
+            SetStatus($"DDO Tracker: signed in as {_settings.Snapshot.UserName ?? _settings.Snapshot.Email}");
+            _devLog.Log("DdoTracker", $"Logged in as {_settings.Snapshot.UserName ?? _settings.Snapshot.Email}");
         }
         finally
         {
@@ -154,6 +168,8 @@ public sealed class DdoTrackerSyncService : IDisposable
             }
 
             _api.SetBearerToken(null);
+            _liveSnapshotEnabled = false;
+            _livePromoteEnabled = false;
             _settings.Update(settings =>
             {
                 settings.Token = null;
@@ -201,6 +217,8 @@ public sealed class DdoTrackerSyncService : IDisposable
                 settings.UserName = me.DisplayName ?? me.Name ?? settings.UserName;
             });
 
+            await RefreshApiInfoAsync().ConfigureAwait(false);
+
             if (syncCharacters)
                 await SyncAccountCharactersAsync().ConfigureAwait(false);
 
@@ -233,7 +251,27 @@ public sealed class DdoTrackerSyncService : IDisposable
         if (!IsSignedIn)
             return;
 
-        var gameCharacters = DiscoverGameCharacters();
+        if (!await _characterSyncGate.WaitAsync(0).ConfigureAwait(false))
+        {
+            _devLog.Log("DdoTracker", "Character sync already in progress — skipped overlapping run");
+            return;
+        }
+
+        try
+        {
+            await SyncAccountCharactersCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _characterSyncGate.Release();
+        }
+    }
+
+    private async Task SyncAccountCharactersCoreAsync()
+    {
+        var gameCharacters = DiscoverGameCharacters()
+            .Where(c => GameCharacterDiscovery.IsPlausibleCharacterName(c.Name))
+            .ToList();
         if (gameCharacters.Count == 0)
         {
             _devLog.Log("DdoTracker", "No game characters discovered to sync");
@@ -304,13 +342,23 @@ public sealed class DdoTrackerSyncService : IDisposable
                 _devLog.Log("DdoTracker", $"Character login heartbeat failed: {ex.Message}");
             }
         }
+
+        // Live sheet is only meaningful for the currently logged-in toon.
+        await PushLiveSnapshotAsync(respectAutoSync: false).ConfigureAwait(false);
     }
 
     public void SelectCharacter(string? characterId)
     {
         var characters = Characters;
         var match = characters.FirstOrDefault(c =>
-            string.Equals(c.Id, characterId, StringComparison.OrdinalIgnoreCase));
+            string.Equals(c.Id, characterId, StringComparison.OrdinalIgnoreCase)
+            && GameCharacterDiscovery.IsPlausibleCharacterName(c.Name));
+
+        if (match == null && !string.IsNullOrWhiteSpace(characterId))
+        {
+            _devLog.Log("DdoTracker", $"Ignored selection of non-plausible character id '{characterId}'");
+            return;
+        }
 
         _settings.Update(settings =>
         {
@@ -322,6 +370,151 @@ public sealed class DdoTrackerSyncService : IDisposable
 
         if (match != null && IsSignedIn)
             _ = NoteLoginSafeAsync(match.Id);
+    }
+
+    /// <summary>
+    /// Builds an API completion payload from a local run, inferring setting from XP when needed.
+    /// </summary>
+    public bool TryBuildCompletionRequest(
+        QuestRunRecord record,
+        out DdoTrackerCompletionRequest? request,
+        out string? skipReason)
+    {
+        request = null;
+        skipReason = null;
+
+        if (record.RunKind != RunKind.Dungeon)
+        {
+            skipReason = "not a dungeon";
+            return false;
+        }
+
+        if (!string.Equals(record.Outcome, "Completed", StringComparison.OrdinalIgnoreCase))
+        {
+            skipReason = $"outcome={record.Outcome}";
+            return false;
+        }
+
+        var working = new QuestRunRecord
+        {
+            QuestDid = record.QuestDid,
+            QuestName = record.QuestName,
+            RunKind = record.RunKind,
+            Difficulty = record.Difficulty,
+            QuestTier = record.QuestTier,
+            CharacterName = record.CharacterName,
+            ServerName = record.ServerName,
+            StartedAtUtc = record.StartedAtUtc,
+            CompletedAtUtc = record.CompletedAtUtc,
+            DurationSeconds = record.DurationSeconds,
+            XpHeroic = record.XpHeroic,
+            XpEpic = record.XpEpic,
+            XpLegendary = record.XpLegendary,
+            XpReaper = record.XpReaper,
+            XpTotal = record.XpTotal,
+            Outcome = record.Outcome
+        };
+
+        var difficulty = NormalizeApiDifficulty(working);
+        if (difficulty == null)
+        {
+            skipReason = "could not resolve remake tier";
+            return false;
+        }
+
+        var setting = TryNormalizeApiSetting(working.Difficulty);
+        if (setting == null && working.XpTotal > 0 && _questCatalog != null)
+        {
+            var inferred = _questCatalog.InferRunDifficultyFromXp(
+                working.QuestName,
+                working.XpHeroic,
+                working.XpEpic,
+                working.XpLegendary,
+                runDifficulty: working.Difficulty);
+            if (!string.IsNullOrWhiteSpace(inferred))
+            {
+                working.Difficulty = inferred!;
+                setting = TryNormalizeApiSetting(inferred);
+                difficulty = NormalizeApiDifficulty(working) ?? difficulty;
+            }
+        }
+
+        // Setting may stay null (Unknown difficulty) — sync the completion anyway, just without a setting.
+        var rawName = working.QuestName.Trim();
+        var syncName = _questCatalog?.ResolveCanonicalName(rawName, difficulty) ?? rawName;
+
+        request = new DdoTrackerCompletionRequest
+        {
+            Name = syncName,
+            Difficulty = difficulty,
+            Setting = setting,
+            DurationSeconds = working.DurationSeconds > 0
+                ? (int)Math.Round(working.DurationSeconds)
+                : null,
+            CompletedAt = (working.CompletedAtUtc == default ? DateTime.UtcNow : working.CompletedAtUtc)
+                .ToUniversalTime()
+                .ToString("o"),
+            XpEarned = working.XpTotal > 0 ? working.XpTotal : null
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// Posts local history runs to a website character (idempotent upserts per API).
+    /// </summary>
+    public async Task<(int Synced, int Skipped)> PushHistoryCompletionsAsync(
+        string characterId,
+        IEnumerable<QuestRunRecord> runs,
+        CancellationToken ct = default)
+    {
+        if (!IsSignedIn)
+            throw new InvalidOperationException("Not signed in to DDO Tracker.");
+
+        if (string.IsNullOrWhiteSpace(characterId))
+            throw new ArgumentException("Character id is required.", nameof(characterId));
+
+        _api.SetBearerToken(_settings.Snapshot.Token);
+        var synced = 0;
+        var skipped = 0;
+
+        foreach (var run in runs)
+        {
+            if (!TryBuildCompletionRequest(run, out var request, out var reason) || request == null)
+            {
+                skipped++;
+                _devLog.Log("DdoTracker", $"History push skipped {run.QuestName}: {reason}");
+                continue;
+            }
+
+            try
+            {
+                await _api.PostCompletionAsync(characterId, request, ct).ConfigureAwait(false);
+                synced++;
+                _devLog.Log(
+                    "DdoTracker",
+                    $"History push: {request.Name} ({request.Difficulty}/{request.Setting ?? "unknown"}) xp={request.XpEarned} → character {characterId}");
+            }
+            catch (Exception ex)
+            {
+                skipped++;
+                _devLog.Log("DdoTracker", $"History push failed for {run.QuestName}: {ex.Message}");
+            }
+        }
+
+        return (synced, skipped);
+    }
+
+    public void SetSelectedCharacter(string characterId, string characterName)
+    {
+        if (!GameCharacterDiscovery.IsPlausibleCharacterName(characterName))
+            throw new ArgumentException("Character name is not plausible.", nameof(characterName));
+
+        _settings.Update(settings =>
+        {
+            settings.SelectedCharacterId = characterId;
+            settings.SelectedCharacterName = characterName;
+        });
+        SetStatus(BuildReadyStatus());
     }
 
     public void HandleLocalRunCompleted(QuestRunRecord record)
@@ -346,19 +539,41 @@ public sealed class DdoTrackerSyncService : IDisposable
         }
 
         var setting = TryNormalizeApiSetting(record.Difficulty);
+        if (setting == null && record.XpTotal > 0 && _questCatalog != null)
+        {
+            var inferred = _questCatalog.InferRunDifficultyFromXp(
+                record.QuestName,
+                record.XpHeroic,
+                record.XpEpic,
+                record.XpLegendary,
+                runDifficulty: record.Difficulty);
+            if (!string.IsNullOrWhiteSpace(inferred))
+            {
+                _devLog.Log(
+                    "DdoTracker",
+                    $"Inferred setting from XP for {record.QuestName}: {record.Difficulty} -> {inferred}");
+                record.Difficulty = inferred!;
+                setting = TryNormalizeApiSetting(inferred);
+                difficulty = NormalizeApiDifficulty(record) ?? difficulty;
+            }
+        }
+
         if (setting == null)
         {
             _devLog.Log(
                 "DdoTracker",
-                $"Skipped sync for {record.QuestName}: difficulty \"{record.Difficulty}\" is unknown (will not guess elite)");
-            SetStatus($"DDO Tracker: skipped {record.QuestName} — difficulty unknown");
-            return;
+                $"Difficulty \"{record.Difficulty}\" is unknown for {record.QuestName} — syncing completion without a setting (will not guess elite)");
         }
 
         var characterId = _settings.Snapshot.SelectedCharacterId;
-        if (string.IsNullOrWhiteSpace(characterId))
+        var characterName = _settings.Snapshot.SelectedCharacterName;
+        if (string.IsNullOrWhiteSpace(characterId)
+            || !GameCharacterDiscovery.IsPlausibleCharacterName(characterName))
         {
             SetStatus("DDO Tracker: choose a website character to sync");
+            _devLog.Log(
+                "DdoTracker",
+                $"Skipped sync for {record.QuestName}: no plausible selected character (id={characterId}, name={characterName})");
             return;
         }
 
@@ -376,12 +591,13 @@ public sealed class DdoTrackerSyncService : IDisposable
             DurationSeconds = record.DurationSeconds > 0
                 ? (int)Math.Round(record.DurationSeconds)
                 : null,
+            XpEarned = record.XpTotal > 0 ? record.XpTotal : null,
             CompletedAtUtc = record.CompletedAtUtc == default ? DateTime.UtcNow : record.CompletedAtUtc,
             QueuedAtUtc = DateTime.UtcNow
         };
 
         _settings.Update(settings => settings.Pending.Add(pending));
-        SetStatus($"DDO Tracker: syncing {pending.Name} ({difficulty}/{pending.Setting})…");
+        SetStatus($"DDO Tracker: syncing {pending.Name} ({difficulty}/{pending.Setting ?? "unknown"})…");
         _ = FlushPendingAsync();
     }
 
@@ -413,15 +629,16 @@ public sealed class DdoTrackerSyncService : IDisposable
                         {
                             Name = item.Name,
                             Difficulty = item.Difficulty,
-                            Setting = string.IsNullOrWhiteSpace(item.Setting) ? "elite" : item.Setting,
+                            Setting = string.IsNullOrWhiteSpace(item.Setting) ? null : item.Setting,
                             DurationSeconds = item.DurationSeconds,
-                            CompletedAt = item.CompletedAtUtc?.ToUniversalTime().ToString("o")
+                            CompletedAt = item.CompletedAtUtc?.ToUniversalTime().ToString("o"),
+                            XpEarned = item.XpEarned is > 0 ? item.XpEarned : null
                         }).ConfigureAwait(false);
 
                     _devLog.Log(
                         "DdoTracker",
-                        $"Synced completion: {item.Name} ({item.Difficulty}/{item.Setting}) → character {item.CharacterId}");
-                    SetStatus($"DDO Tracker: synced {item.Name} ({item.Difficulty}/{item.Setting})");
+                        $"Synced completion: {item.Name} ({item.Difficulty}/{item.Setting ?? "unknown"}) → character {item.CharacterId}");
+                    SetStatus($"DDO Tracker: synced {item.Name} ({item.Difficulty}/{item.Setting ?? "unknown"})");
                 }
                 catch (Exception ex)
                 {
@@ -617,9 +834,21 @@ public sealed class DdoTrackerSyncService : IDisposable
 
     private void EnsureCharacterSelection()
     {
-        var characters = Characters;
+        var characters = Characters
+            .Where(c => GameCharacterDiscovery.IsPlausibleCharacterName(c.Name))
+            .ToList();
         if (characters.Count == 0)
         {
+            // Keep a prior valid selection if website list still has only ghosts filtered out of UI.
+            var snapshot = _settings.Snapshot;
+            if (!string.IsNullOrWhiteSpace(snapshot.SelectedCharacterName)
+                && GameCharacterDiscovery.IsPlausibleCharacterName(snapshot.SelectedCharacterName)
+                && !string.IsNullOrWhiteSpace(snapshot.SelectedCharacterId))
+            {
+                SetStatus(BuildReadyStatus());
+                return;
+            }
+
             _settings.Update(settings =>
             {
                 settings.SelectedCharacterId = null;
@@ -629,8 +858,35 @@ public sealed class DdoTrackerSyncService : IDisposable
             return;
         }
 
+        // Drop a previously auto-selected ghost (Player / numeric id).
+        var currentSelectedName = _settings.Snapshot.SelectedCharacterName;
+        if (!GameCharacterDiscovery.IsPlausibleCharacterName(currentSelectedName))
+        {
+            _settings.Update(settings =>
+            {
+                settings.SelectedCharacterId = null;
+                settings.SelectedCharacterName = null;
+            });
+            _devLog.Log(
+                "DdoTracker",
+                $"Cleared ghost website selection '{currentSelectedName}'");
+        }
+
         var gameName = _provider.GetCurrentCharacterName()?.Trim();
-        var match = FindBestCharacterMatch(characters, gameName);
+        DdoTrackerCharacter? match = null;
+        if (GameCharacterDiscovery.IsPlausibleCharacterName(gameName))
+            match = FindBestCharacterMatch(characters, gameName);
+
+        // Invalid in-game name (Player / numeric): keep prior valid selection.
+        if (match == null
+            && !GameCharacterDiscovery.IsPlausibleCharacterName(gameName)
+            && !string.IsNullOrWhiteSpace(_settings.Snapshot.SelectedCharacterId)
+            && characters.Any(c =>
+                string.Equals(c.Id, _settings.Snapshot.SelectedCharacterId, StringComparison.OrdinalIgnoreCase)))
+        {
+            SetStatus(BuildReadyStatus());
+            return;
+        }
 
         match ??= characters.Count == 1 ? characters[0] : null;
 
@@ -671,7 +927,7 @@ public sealed class DdoTrackerSyncService : IDisposable
         IReadOnlyList<DdoTrackerCharacter> characters,
         string? gameName)
     {
-        if (string.IsNullOrWhiteSpace(gameName) || characters.Count == 0)
+        if (!GameCharacterDiscovery.IsPlausibleCharacterName(gameName) || characters.Count == 0)
             return null;
 
         var exact = characters.FirstOrDefault(c =>
@@ -681,7 +937,7 @@ public sealed class DdoTrackerSyncService : IDisposable
         if (exact != null)
             return exact;
 
-        GameCharacterDiscovery.SplitDisplayName(gameName, out var given, out var surname);
+        GameCharacterDiscovery.SplitDisplayName(gameName!, out var given, out var surname);
         if (!string.IsNullOrWhiteSpace(surname))
         {
             var byParts = characters.FirstOrDefault(c =>
@@ -692,7 +948,7 @@ public sealed class DdoTrackerSyncService : IDisposable
         }
 
         var startsWith = characters
-            .Where(c => gameName.StartsWith(c.Name, StringComparison.OrdinalIgnoreCase)
+            .Where(c => gameName!.StartsWith(c.Name, StringComparison.OrdinalIgnoreCase)
                 || c.Name.StartsWith(gameName, StringComparison.OrdinalIgnoreCase)
                 || (!string.IsNullOrWhiteSpace(c.GivenName)
                     && gameName.StartsWith(c.GivenName, StringComparison.OrdinalIgnoreCase)))
@@ -702,7 +958,7 @@ public sealed class DdoTrackerSyncService : IDisposable
             return startsWith;
 
         return characters.FirstOrDefault(c =>
-            gameName.Contains(c.Name, StringComparison.OrdinalIgnoreCase)
+            gameName!.Contains(c.Name, StringComparison.OrdinalIgnoreCase)
             || c.Name.Contains(gameName, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -782,6 +1038,259 @@ public sealed class DdoTrackerSyncService : IDisposable
         }
     }
 
+    private async Task RefreshApiInfoAsync()
+    {
+        try
+        {
+            var info = await _api.GetInfoAsync().ConfigureAwait(false);
+            _liveSnapshotEnabled = info.FeatureEnabled("liveSnapshot");
+            _livePromoteEnabled = info.FeatureEnabled("livePromoteToPlanned");
+            _devLog.Log(
+                "DdoTracker",
+                $"API info v{info.ApiVersion?.ToString() ?? "?"} liveSnapshot={_liveSnapshotEnabled} livePromote={_livePromoteEnabled}");
+        }
+        catch (Exception ex)
+        {
+            _liveSnapshotEnabled = false;
+            _livePromoteEnabled = false;
+            _devLog.Log("DdoTracker", $"API /info failed (live sync disabled): {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Full live sheet upload for the currently selected / logged-in character.
+    /// </summary>
+    public async Task PushLiveSnapshotAsync(bool respectAutoSync = true)
+    {
+        if (!IsSignedIn || !_liveSnapshotEnabled)
+            return;
+
+        if (respectAutoSync && !AutoSync)
+            return;
+
+        var characterId = _settings.Snapshot.SelectedCharacterId;
+        if (string.IsNullOrWhiteSpace(characterId))
+            return;
+
+        var gameName = _provider.GetCurrentCharacterName()?.Trim();
+        if (!GameCharacterDiscovery.IsPlausibleCharacterName(gameName))
+        {
+            _devLog.Log("LiveSheet", "Skipped live push — no plausible current character");
+            return;
+        }
+
+        if (!await _livePushGate.WaitAsync(0).ConfigureAwait(false))
+        {
+            _devLog.Log("LiveSheet", "Live push already in progress — skipped overlapping run");
+            return;
+        }
+
+        try
+        {
+            _api.SetBearerToken(_settings.Snapshot.Token);
+            var document = _liveSheet.BuildFullSheet();
+            _lastLivePushJson = DdoTrackerApiClient.SerializeIndented(document);
+            _lastLivePushAtUtc = DateTime.UtcNow;
+
+            await _api.PutLiveSnapshotAsync(characterId, document).ConfigureAwait(false);
+            _lastLivePushOutcome = $"OK — accepted by API for '{_settings.Snapshot.SelectedCharacterName}'";
+            _devLog.Log(
+                "LiveSheet",
+                $"PUT live for '{_settings.Snapshot.SelectedCharacterName}' incomplete=[{string.Join(",", document.Meta?.Incomplete ?? [])}]");
+
+            await TryPromoteLiveOnceAsync(characterId).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _lastLivePushOutcome = $"FAILED — {ex.Message}";
+            _devLog.Log("LiveSheet", $"Live snapshot push failed: {ex.Message}");
+        }
+        finally
+        {
+            _livePushGate.Release();
+        }
+    }
+
+    public async Task PushLiveTreePartialAsync(LiveTreeDomain domain, bool respectAutoSync = true)
+    {
+        if (!IsSignedIn || !_liveSnapshotEnabled)
+            return;
+
+        if (respectAutoSync && !AutoSync)
+            return;
+
+        var characterId = _settings.Snapshot.SelectedCharacterId;
+        if (string.IsNullOrWhiteSpace(characterId))
+            return;
+
+        var gameName = _provider.GetCurrentCharacterName()?.Trim();
+        if (!GameCharacterDiscovery.IsPlausibleCharacterName(gameName))
+            return;
+
+        try
+        {
+            _api.SetBearerToken(_settings.Snapshot.Token);
+            var patch = _liveSheet.BuildTreePartial(domain);
+            await _api.PutLivePartialAsync(characterId, patch).ConfigureAwait(false);
+            _devLog.Log("LiveSheet", $"PUT live/partial {domain} for '{_settings.Snapshot.SelectedCharacterName}'");
+        }
+        catch (Exception ex)
+        {
+            _devLog.Log("LiveSheet", $"Live partial ({domain}) push failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Full diagnostic dump: sync state, the last payload actually sent, and a fresh
+    /// live-sheet build with raw SDK data. Safe to call from any thread; never throws.
+    /// </summary>
+    public string BuildLiveSheetDebugReport()
+    {
+        var sb = new System.Text.StringBuilder(8 * 1024);
+        var snapshot = _settings.Snapshot;
+
+        sb.AppendLine("==================================================================");
+        sb.AppendLine("DDO TRACKER SYNC STATE");
+        sb.AppendLine("==================================================================");
+        sb.AppendLine($"Signed in:                {IsSignedIn}{(IsSignedIn ? $" ({snapshot.Email ?? "account"})" : string.Empty)}");
+        sb.AppendLine($"Auto sync:                {snapshot.AutoSync}");
+        sb.AppendLine($"API feature liveSnapshot: {_liveSnapshotEnabled}");
+        sb.AppendLine($"API feature livePromote:  {_livePromoteEnabled}");
+        sb.AppendLine($"Selected website char:    {snapshot.SelectedCharacterName ?? "<none>"} (id: {snapshot.SelectedCharacterId ?? "<none>"})");
+        sb.AppendLine();
+
+        if (_lastLivePushAtUtc is { } at)
+        {
+            sb.AppendLine($"Last live push:           {at.ToLocalTime():yyyy-MM-dd HH:mm:ss} (local)");
+            sb.AppendLine($"Last push outcome:        {_lastLivePushOutcome ?? "<unknown>"}");
+        }
+        else
+        {
+            sb.AppendLine("Last live push:           <never in this session>");
+        }
+
+        sb.AppendLine();
+
+        try
+        {
+            sb.Append(_liveSheet.BuildDebugReport());
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"! Debug report generation failed: {ex}");
+        }
+
+        if (!string.IsNullOrEmpty(_lastLivePushJson))
+        {
+            sb.AppendLine();
+            sb.AppendLine("------------------------------------------------------------------");
+            sb.AppendLine("LAST PAYLOAD ACTUALLY SENT TO API");
+            sb.AppendLine("------------------------------------------------------------------");
+            sb.AppendLine(_lastLivePushJson);
+        }
+
+        return sb.ToString();
+    }
+
+    private async Task TryPromoteLiveOnceAsync(string characterId)
+    {
+        if (!_livePromoteEnabled)
+            return;
+
+        var alreadyPromoted = _settings.Snapshot.PromotedLiveCharacterIds
+            .Any(id => string.Equals(id, characterId, StringComparison.OrdinalIgnoreCase));
+        if (alreadyPromoted)
+            return;
+
+        try
+        {
+            await _api.PromoteLiveToPlannedAsync(characterId).ConfigureAwait(false);
+            _settings.Update(settings =>
+            {
+                if (settings.PromotedLiveCharacterIds.Any(id =>
+                        string.Equals(id, characterId, StringComparison.OrdinalIgnoreCase)))
+                    return;
+
+                settings.PromotedLiveCharacterIds.Add(characterId);
+            });
+            _devLog.Log("LiveSheet", $"Promoted live → planned for character id {characterId}");
+        }
+        catch (Exception ex)
+        {
+            _devLog.Log("LiveSheet", $"Promote-to-planned failed: {ex.Message}");
+        }
+    }
+
+    private void AttachLiveSheetEvents()
+    {
+        var events = _provider.EventProvider;
+
+        events.OnLevelup.AddHandler(async _ =>
+            await PushLiveSnapshotAsync(respectAutoSync: true).ConfigureAwait(false));
+
+        events.OnEnhancementTreeUpdated.AddHandler(async _ =>
+            await PushLiveTreePartialAsync(LiveTreeDomain.Enhancements).ConfigureAwait(false));
+
+        events.OnDestinyTreeUpdated.AddHandler(async _ =>
+            await PushLiveTreePartialAsync(LiveTreeDomain.Destiny).ConfigureAwait(false));
+
+        events.OnReaperTreeUpdated.AddHandler(async _ =>
+            await PushLiveTreePartialAsync(LiveTreeDomain.Reaper).ConfigureAwait(false));
+
+        events.OnAllEnhancementsUpdated.AddHandler(() =>
+        {
+            ScheduleDebouncedFullLivePush();
+            return Task.CompletedTask;
+        });
+
+        events.OnAllDestinyTreesUpdated.AddHandler(() =>
+        {
+            ScheduleDebouncedFullLivePush();
+            return Task.CompletedTask;
+        });
+
+        events.OnAllReaperTreesUpdated.AddHandler(() =>
+        {
+            ScheduleDebouncedFullLivePush();
+            return Task.CompletedTask;
+        });
+    }
+
+    private void ScheduleDebouncedFullLivePush()
+    {
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _liveDebounceCts, cts);
+        try
+        {
+            previous?.Cancel();
+        }
+        catch
+        {
+            // Ignore cancel races.
+        }
+
+        previous?.Dispose();
+
+        _ = DebouncedFullLivePushAsync(cts);
+    }
+
+    private async Task DebouncedFullLivePushAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(LiveDebounceDelay, cts.Token).ConfigureAwait(false);
+            await PushLiveSnapshotAsync(respectAutoSync: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer debounce.
+        }
+        catch (Exception ex)
+        {
+            _devLog.Log("LiveSheet", $"Debounced live push failed: {ex.Message}");
+        }
+    }
+
     private void SetBusy(bool busy)
     {
         lock (_lock)
@@ -804,7 +1313,19 @@ public sealed class DdoTrackerSyncService : IDisposable
 
     public void Dispose()
     {
+        try
+        {
+            _liveDebounceCts?.Cancel();
+            _liveDebounceCts?.Dispose();
+        }
+        catch
+        {
+            // Ignore dispose races.
+        }
+
         _api.Dispose();
         _flushGate.Dispose();
+        _characterSyncGate.Dispose();
+        _livePushGate.Dispose();
     }
 }

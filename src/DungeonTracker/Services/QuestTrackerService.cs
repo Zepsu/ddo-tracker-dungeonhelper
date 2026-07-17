@@ -923,6 +923,7 @@ public sealed class QuestTrackerService : IDisposable
         var xp = startSnapshot == null
             ? new XpBreakdown()
             : XpBreakdown.FromDelta(startSnapshot, XpTracker.Capture(_provider));
+        var remakeHint = _activeRun?.Difficulty;
 
         // OnAddAlert "You receive N XP" is the game's declared adventure award.
         // Prefer it when larger than the live delta — Character_TotalXP often lags the
@@ -932,7 +933,7 @@ public sealed class QuestTrackerService : IDisposable
             _devLog.Log(
                 "Xp",
                 $"Using OnAddAlert XP hint={_dungeonEventXpHint} (delta adventure={xp.Total}, reaper={xp.Reaper})");
-            return AssignAdventureXp(xp, _dungeonEventXpHint);
+            return AssignAdventureXp(xp, _dungeonEventXpHint, remakeHint);
         }
 
         if (xp.AwardTotal > 0)
@@ -946,23 +947,37 @@ public sealed class QuestTrackerService : IDisposable
         if (_dungeonEventXpHint > 0)
         {
             _devLog.Log("Xp", $"Using OnAddAlert XP hint: {_dungeonEventXpHint}");
-            return AssignAdventureXp(xp, _dungeonEventXpHint);
+            return AssignAdventureXp(xp, _dungeonEventXpHint, remakeHint);
         }
 
         _devLog.Log("Xp", "No XP captured — recording 0");
         return xp;
     }
 
-    private static XpBreakdown AssignAdventureXp(XpBreakdown existing, long adventureXp)
+    private static XpBreakdown AssignAdventureXp(
+        XpBreakdown existing,
+        long adventureXp,
+        string? runDifficulty = null)
     {
-        // Keep any reaper delta; place adventure XP into the remake bucket that already moved.
-        if (existing.Legendary > 0)
+        // Keep any reaper delta; place adventure XP into the remake bucket that already moved,
+        // or the remake implied by the portal/run label when counters still show Heroic.
+        if (existing.Legendary > 0
+            || DifficultyImpliesRemake(runDifficulty, "Legendary"))
             return new XpBreakdown { Legendary = adventureXp, Reaper = existing.Reaper };
 
-        if (existing.Epic > 0)
+        if (existing.Epic > 0
+            || DifficultyImpliesRemake(runDifficulty, "Epic"))
             return new XpBreakdown { Epic = adventureXp, Reaper = existing.Reaper };
 
         return new XpBreakdown { Heroic = adventureXp, Reaper = existing.Reaper };
+    }
+
+    private static bool DifficultyImpliesRemake(string? runDifficulty, string remake)
+    {
+        if (string.IsNullOrWhiteSpace(runDifficulty))
+            return false;
+
+        return runDifficulty.Contains(remake, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ShouldAutoStart(bool? inTown, uint instanceQuestDid, bool isBlocked)
@@ -1125,6 +1140,7 @@ public sealed class QuestTrackerService : IDisposable
             difficulty = _activeRun.Difficulty;
 
         var outcome = ResolveRunOutcome(reason);
+        var remakeHint = difficulty;
         var record = new QuestRunRecord
         {
             QuestDid = _activeRun.QuestDid,
@@ -1149,7 +1165,8 @@ public sealed class QuestTrackerService : IDisposable
             record.QuestName,
             xp.Heroic,
             xp.Epic,
-            xp.Legendary);
+            xp.Legendary,
+            runDifficulty: remakeHint);
 
         if (!string.IsNullOrWhiteSpace(inferredDifficulty)
             && (QuestLevelResolver.IsUnknownDifficulty(record.Difficulty)
@@ -1171,7 +1188,8 @@ public sealed class QuestTrackerService : IDisposable
                 record.QuestName,
                 xp.Heroic,
                 xp.Epic,
-                xp.Legendary);
+                xp.Legendary,
+                runDifficulty: remakeHint);
             if (!string.IsNullOrWhiteSpace(inferredFromXp)
                 && !string.Equals(record.Difficulty, inferredFromXp, StringComparison.OrdinalIgnoreCase))
             {
@@ -1184,7 +1202,10 @@ public sealed class QuestTrackerService : IDisposable
             "Run",
             $"{outcome} {record.QuestName} via {reason}: {FormatDuration(duration)}, adventure={xp.Total} XP, reaper={xp.Reaper}, difficulty={record.Difficulty}");
 
-        var catalogReferenceXp = QuestCatalog.TryGetReferenceXp(record.QuestName, record.Difficulty);
+        var catalogReferenceXp = QuestCatalog.TryGetReferenceXp(
+            record.QuestName,
+            record.Difficulty,
+            record.QuestTier);
         if (catalogReferenceXp is > 0)
             _devLog.Log("Catalog", $"Reference XP for {record.Difficulty}: {catalogReferenceXp.Value} (measured {xp.Total})");
 
@@ -1367,7 +1388,12 @@ public sealed class QuestTrackerService : IDisposable
         if ((xpHeroic > 0 || xpEpic > 0 || xpLegendary > 0)
             && QuestLevelResolver.IsUnknownDifficulty(difficulty))
         {
-            var fromXp = QuestCatalog.InferRunDifficultyFromXp(run.QuestName, xpHeroic, xpEpic, xpLegendary);
+            var fromXp = QuestCatalog.InferRunDifficultyFromXp(
+                run.QuestName,
+                xpHeroic,
+                xpEpic,
+                xpLegendary,
+                runDifficulty: difficulty);
             if (!string.IsNullOrWhiteSpace(fromXp))
                 difficulty = fromXp!;
 

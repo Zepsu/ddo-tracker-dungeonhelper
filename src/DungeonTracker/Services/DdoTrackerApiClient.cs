@@ -18,6 +18,15 @@ public sealed class DdoTrackerApiClient : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new(JsonOptions)
+    {
+        WriteIndented = true
+    };
+
+    /// <summary>Serializes a payload exactly as the API would receive it, pretty-printed for debugging.</summary>
+    public static string SerializeIndented(object payload) =>
+        JsonSerializer.Serialize(payload, IndentedJsonOptions);
+
     private readonly HttpClient _http;
 
     public DdoTrackerApiClient(string? baseUrl = null)
@@ -37,14 +46,21 @@ public sealed class DdoTrackerApiClient : IDisposable
             : new AuthenticationHeaderValue("Bearer", token.Trim());
     }
 
-    public async Task<DdoTrackerLoginResponse> LoginAsync(string email, string password, CancellationToken ct = default)
+    public async Task<DdoTrackerLoginResponse> LoginAsync(string identifier, string password, CancellationToken ct = default)
     {
+        var trimmed = identifier.Trim();
         var payload = new DdoTrackerLoginRequest
         {
-            Email = email.Trim(),
+            Identifier = trimmed,
             Password = password,
             Label = PluginTokenLabel
         };
+
+        // Keep email populated for older API builds when the identifier looks like an email.
+        if (trimmed.Contains('@', StringComparison.Ordinal))
+            payload.Email = trimmed;
+        else
+            payload.Username = trimmed;
 
         using var response = await SendAsync(
             HttpMethod.Post,
@@ -211,6 +227,130 @@ public sealed class DdoTrackerApiClient : IDisposable
             throw CreateApiException(response, body, "Could not load quest catalog");
 
         return body;
+    }
+
+    public async Task<DdoTrackerApiInfo> GetInfoAsync(CancellationToken ct = default)
+    {
+        using var response = await SendAsync(HttpMethod.Get, "info", null, authenticated: true, ct)
+            .ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw CreateApiException(response, body, "Could not load API info");
+
+        var info = JsonSerializer.Deserialize<DdoTrackerApiInfo>(body, JsonOptions)
+            ?? throw new DdoTrackerApiException((int)response.StatusCode, "API info response was empty", body);
+
+        info.FeatureFlags = ExtractFeatureFlags(body);
+        return info;
+    }
+
+    public async Task PutLiveSnapshotAsync(
+        string characterId,
+        LiveCharacterDocument document,
+        bool merge = false,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(characterId))
+            throw new ArgumentException("Character id is required.", nameof(characterId));
+
+        var path = $"characters/{Uri.EscapeDataString(characterId.Trim())}/live";
+        if (merge)
+            path += "?merge=1";
+
+        using var response = await SendAsync(HttpMethod.Put, path, document, authenticated: true, ct)
+            .ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw CreateApiException(response, body, "Could not upload live character snapshot");
+    }
+
+    public async Task PutLivePartialAsync(
+        string characterId,
+        LiveCharacterPartialPatch patch,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(characterId))
+            throw new ArgumentException("Character id is required.", nameof(characterId));
+
+        using var response = await SendAsync(
+            HttpMethod.Put,
+            $"characters/{Uri.EscapeDataString(characterId.Trim())}/live/partial",
+            patch,
+            authenticated: true,
+            ct).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw CreateApiException(response, body, "Could not upload live character partial");
+    }
+
+    public async Task<LiveCharacterDocument?> GetLiveSnapshotAsync(
+        string characterId,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(characterId))
+            throw new ArgumentException("Character id is required.", nameof(characterId));
+
+        using var response = await SendAsync(
+            HttpMethod.Get,
+            $"characters/{Uri.EscapeDataString(characterId.Trim())}/live",
+            null,
+            authenticated: true,
+            ct).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+        if (!response.IsSuccessStatusCode)
+            throw CreateApiException(response, body, "Could not load live character snapshot");
+
+        return JsonSerializer.Deserialize<LiveCharacterDocument>(body, JsonOptions);
+    }
+
+    public async Task PromoteLiveToPlannedAsync(string characterId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(characterId))
+            throw new ArgumentException("Character id is required.", nameof(characterId));
+
+        using var response = await SendAsync(
+            HttpMethod.Post,
+            $"characters/{Uri.EscapeDataString(characterId.Trim())}/live/promote-to-planned",
+            null,
+            authenticated: true,
+            ct).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw CreateApiException(response, body, "Could not promote live snapshot to planned");
+    }
+
+    private static Dictionary<string, bool> ExtractFeatureFlags(string body)
+    {
+        var map = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("features", out var features)
+                || features.ValueKind != JsonValueKind.Object)
+                return map;
+
+            foreach (var prop in features.EnumerateObject())
+            {
+                map[prop.Name] = prop.Value.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.Number => prop.Value.TryGetInt64(out var n) && n != 0,
+                    JsonValueKind.String => !string.IsNullOrWhiteSpace(prop.Value.GetString())
+                        && !string.Equals(prop.Value.GetString(), "false", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(prop.Value.GetString(), "0", StringComparison.Ordinal),
+                    _ => false
+                };
+            }
+        }
+        catch
+        {
+            // Empty map — features treated as unavailable.
+        }
+
+        return map;
     }
 
     private async Task<HttpResponseMessage> SendAsync(

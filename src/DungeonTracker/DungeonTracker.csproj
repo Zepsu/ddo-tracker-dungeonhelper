@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Authors>tom</Authors>
     <Product>Dungeon Tracker</Product>
-    <Version>0.0.1</Version>
+    <Version>0.0.2</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>DungeonTracker</AssemblyName>
     <RootNamespace>DungeonTracker</RootNamespace>

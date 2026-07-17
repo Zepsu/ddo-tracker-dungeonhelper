@@ -12,6 +12,11 @@ public sealed class DdoTrackerSettings
     public string? SelectedCharacterId { get; set; }
     public string? SelectedCharacterName { get; set; }
     public List<DdoTrackerPendingCompletion> Pending { get; set; } = new();
+
+    /// <summary>
+    /// Website character ids that have already had live → planned promote-to-planned once.
+    /// </summary>
+    public List<string> PromotedLiveCharacterIds { get; set; } = new();
 }
 
 public sealed class GameAccountCharacter
@@ -41,8 +46,10 @@ public sealed class DdoTrackerPendingCompletion
     public string CharacterId { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public string Difficulty { get; set; } = "Heroic";
-    public string Setting { get; set; } = "elite";
+    /// <summary>API setting (casual|normal|hard|elite|reaper). Null when the run difficulty was Unknown.</summary>
+    public string? Setting { get; set; }
     public int? DurationSeconds { get; set; }
+    public long? XpEarned { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
     public DateTime QueuedAtUtc { get; set; } = DateTime.UtcNow;
     public int Attempts { get; set; }
@@ -50,7 +57,9 @@ public sealed class DdoTrackerPendingCompletion
 
 public sealed class DdoTrackerLoginRequest
 {
-    public string Email { get; set; } = string.Empty;
+    public string? Identifier { get; set; }
+    public string? Email { get; set; }
+    public string? Username { get; set; }
     public string Password { get; set; } = string.Empty;
     public string? Label { get; set; }
 }
@@ -132,6 +141,7 @@ public sealed class DdoTrackerCompletionRequest
     public string? Setting { get; set; }
     public int? DurationSeconds { get; set; }
     public string? CompletedAt { get; set; }
+    public long? XpEarned { get; set; }
 }
 
 public sealed class DdoTrackerApiException : Exception

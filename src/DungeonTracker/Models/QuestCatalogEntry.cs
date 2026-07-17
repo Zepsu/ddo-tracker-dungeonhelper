@@ -25,4 +25,16 @@ public sealed class QuestCatalogEntry
 
     [JsonPropertyName("eliteXP")]
     public int? EliteXp { get; set; }
+
+    [JsonPropertyName("duration")]
+    public string? Duration { get; set; }
+
+    [JsonPropertyName("pack")]
+    public string? Pack { get; set; }
+
+    [JsonPropertyName("patron")]
+    public string? Patron { get; set; }
+
+    [JsonPropertyName("favor")]
+    public int? Favor { get; set; }
 }

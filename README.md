@@ -1,8 +1,8 @@
 # Dungeon Tracker
 
-**Version 0.0.1 (beta)** — a [Dungeon Helper](https://dungeonhelper.com/) plugin that tracks DDO dungeon runs locally and optionally syncs completions to [DDO Tracker](https://ddotracker.zepsu.com/).
+**Version 0.0.2 (beta)** — a [Dungeon Helper](https://dungeonhelper.com/) plugin that tracks DDO dungeon runs locally and optionally syncs completions to [DDO Tracker](https://ddotracker.zepsu.com/).
 
-> **Beta notice:** Challenge difficulty (Casual / Normal / Hard / Elite / Reaper) is often reported as **Unknown** with the current Dungeon Helper SDK. Reliable difficulty detection is expected with **Dungeon Helper 5**. Until then, synced difficulty settings only post when a real setting was read (Unknown is not guessed as Elite).
+> **Beta notice:** Challenge difficulty (Casual / Normal / Hard / Elite / Reaper) is often reported as **Unknown** with the current Dungeon Helper SDK. Reliable difficulty detection is expected with **Dungeon Helper 5**. Until then, completions still sync when the difficulty is Unknown, but they post without a challenge setting (Unknown is not guessed as Elite).
 
 ## Features
 
@@ -85,7 +85,7 @@ dotnet build .\src\DungeonTracker\DungeonTracker.csproj -c Release
 
 The project deploys `DungeonTracker.dll`, deps, and `quests.json` into this plugin folder after a successful build.
 
-## Known limitations (0.0.1 beta)
+## Known limitations (0.0.2 beta)
 
 | Area | Status |
 |------|--------|

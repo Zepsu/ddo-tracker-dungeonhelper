@@ -18,14 +18,20 @@ public sealed partial class IngameUI : Form
     private readonly System.Windows.Forms.Timer _elapsedTimer;
     private readonly System.Windows.Forms.Timer _completedFlashTimer;
     private bool _debugVisible;
+    private bool _configureVisible;
     private bool _uiInitialized;
     private bool _suppressCloudCharacterEvents;
+    private readonly DdoTrackerConfigPanel _configPanel;
 
     public IngameUI(QuestTrackerService tracker, DdoTrackerSyncService cloudSync)
     {
         _tracker = tracker;
         _cloudSync = cloudSync;
         InitializeComponent();
+
+        _configPanel = new DdoTrackerConfigPanel(_cloudSync, _tracker);
+        _configPanel.BackRequested += () => ShowPage(ContentPage.History);
+        pnlConfigure.Controls.Add(_configPanel);
 
         _elapsedTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _elapsedTimer.Tick += (_, _) => OnElapsedTick();
@@ -54,6 +60,13 @@ public sealed partial class IngameUI : Form
 
         Load += (_, _) => RunOnUiThread(EnsureUiInitialized);
         Shown += (_, _) => RunOnUiThread(EnsureUiInitialized);
+    }
+
+    private enum ContentPage
+    {
+        History,
+        Debug,
+        Configure
     }
 
     private void OnElapsedTick()
@@ -124,15 +137,16 @@ public sealed partial class IngameUI : Form
     private void UpdateCloudDisplay()
     {
         lblCloudStatus.Text = _cloudSync.StatusMessage;
-        btnCloudConfigure.Text = "Configure…";
+        btnCloudConfigure.Text = _configureVisible ? "← Tracker" : "Configure…";
 
         _suppressCloudCharacterEvents = true;
-        cmbCloudCharacter.Visible = _cloudSync.IsSignedIn;
+        cmbCloudCharacter.Visible = _cloudSync.IsSignedIn && !_configureVisible;
         cmbCloudCharacter.Items.Clear();
 
         if (_cloudSync.IsSignedIn)
         {
-            foreach (var character in _cloudSync.Characters)
+            foreach (var character in _cloudSync.Characters
+                         .Where(c => GameCharacterDiscovery.IsPlausibleCharacterName(c.Name)))
                 cmbCloudCharacter.Items.Add(character);
 
             var selectedId = _cloudSync.SelectedCharacterId;
@@ -155,9 +169,47 @@ public sealed partial class IngameUI : Form
 
     private void btnCloudConfigure_Click(object? sender, EventArgs e)
     {
-        using var dialog = new DdoTrackerConfigForm(_cloudSync);
-        dialog.ShowDialog(this);
+        if (_configureVisible)
+            ShowPage(ContentPage.History);
+        else
+            ShowPage(ContentPage.Configure);
+    }
+
+    private void ShowPage(ContentPage page)
+    {
+        _configureVisible = page == ContentPage.Configure;
+        _debugVisible = page == ContentPage.Debug;
+
+        pnlHistory.Visible = page == ContentPage.History;
+        pnlDebug.Visible = page == ContentPage.Debug;
+        pnlConfigure.Visible = page == ContentPage.Configure;
+
+        btnToggleDebug.Text = _debugVisible ? "Hide Debug" : "Show Debug";
+        btnToggleDebug.Visible = page != ContentPage.Configure;
+        btnStopTracking.Visible = page != ContentPage.Configure;
+        btnClearHistory.Visible = page != ContentPage.Configure;
+
+        if (page == ContentPage.Configure)
+        {
+            lblHeader.Text = "DDO Tracker settings";
+            pnlConfigure.BringToFront();
+            _configPanel.Activate();
+        }
+        else if (page == ContentPage.Debug)
+        {
+            lblHeader.Text = "Quest Tracker";
+            pnlDebug.BringToFront();
+            _tracker.RefreshNow();
+            UpdateDebugDisplay();
+        }
+        else
+        {
+            lblHeader.Text = "Quest Tracker";
+            pnlHistory.BringToFront();
+        }
+
         UpdateCloudDisplay();
+        pnlContent.PerformLayout();
     }
 
     private void cmbCloudCharacter_SelectedIndexChanged(object? sender, EventArgs e)
@@ -277,9 +329,7 @@ public sealed partial class IngameUI : Form
 
         var xp = _tracker.CurrentXpBreakdown;
         var xpPerMinute = xp.PerMinute(elapsed.TotalSeconds);
-        lblXpValue.Text = xp.Total > 0
-            ? $"XP: {xp.Total:N0} · {xpPerMinute:N0}/min"
-            : "XP: 0";
+        lblXpValue.Text = FormatXpLabel(xp.Total, xp.Reaper, xpPerMinute);
     }
 
     private void UpdateDebugDisplay()
@@ -337,11 +387,32 @@ public sealed partial class IngameUI : Form
             item.SubItems.Add(run.Difficulty);
             item.SubItems.Add(FormatDuration(TimeSpan.FromSeconds(run.DurationSeconds)));
             item.SubItems.Add(run.XpTotal > 0 ? run.XpTotal.ToString("N0") : "—");
+            item.SubItems.Add(run.XpReaper > 0 ? run.XpReaper.ToString("N0") : "—");
             item.SubItems.Add(run.XpPerMinute > 0 ? run.XpPerMinute.ToString("N0") : "—");
             lvHistory.Items.Add(item);
         }
 
         lvHistory.EndUpdate();
+    }
+
+    private static string FormatXpLabel(long adventureXp, long reaperXp, double xpPerMinute)
+    {
+        if (adventureXp <= 0 && reaperXp <= 0)
+            return "XP: 0";
+
+        var parts = new List<string>();
+        if (adventureXp > 0)
+            parts.Add($"XP: {adventureXp:N0}");
+        else
+            parts.Add("XP: 0");
+
+        if (reaperXp > 0)
+            parts.Add($"Reaper: {reaperXp:N0}");
+
+        if (adventureXp > 0 && xpPerMinute > 0)
+            parts.Add($"{xpPerMinute:N0}/min");
+
+        return string.Join(" · ", parts);
     }
 
     private static string FormatActiveRunLabel(ActiveQuestRun run)
@@ -397,23 +468,7 @@ public sealed partial class IngameUI : Form
 
     private void btnToggleDebug_Click(object sender, EventArgs e)
     {
-        _debugVisible = !_debugVisible;
-        pnlHistory.Visible = !_debugVisible;
-        pnlDebug.Visible = _debugVisible;
-        btnToggleDebug.Text = _debugVisible ? "Hide Debug" : "Show Debug";
-
-        if (_debugVisible)
-        {
-            pnlDebug.BringToFront();
-            _tracker.RefreshNow();
-            UpdateDebugDisplay();
-        }
-        else
-        {
-            pnlHistory.BringToFront();
-        }
-
-        pnlContent.PerformLayout();
+        ShowPage(_debugVisible ? ContentPage.History : ContentPage.Debug);
     }
 
     private void btnClearHistory_Click(object sender, EventArgs e)

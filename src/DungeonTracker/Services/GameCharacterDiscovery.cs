@@ -64,6 +64,33 @@ public static class GameCharacterDiscovery
             surname = null;
     }
 
+    /// <summary>
+    /// Rejects SDK placeholders and accidental character-id strings that must not be
+    /// upserted to the website or used as the selected sync target.
+    /// </summary>
+    public static bool IsPlausibleCharacterName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var trimmed = name.Trim();
+        if (trimmed.Equals("Player", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("None", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Pure numeric ids (e.g. "643275472") from a bad GetCurrentCharacterName read.
+        if (trimmed.All(char.IsDigit))
+            return false;
+
+        // Long hex blobs used as folder/account hashes, not display names.
+        if (trimmed.Length >= 40 && trimmed.All(static c =>
+                c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F')))
+            return false;
+
+        return true;
+    }
+
     private static void TryAddFromSdkRoster(
         IDdoGameDataProvider provider,
         IDictionary<string, GameAccountCharacter> byName)
@@ -77,7 +104,7 @@ public static class GameCharacterDiscovery
             var server = provider.GetServerName()?.Trim();
             foreach (var character in roster)
             {
-                if (character == null || string.IsNullOrWhiteSpace(character.Name))
+                if (character == null || !IsPlausibleCharacterName(character.Name))
                     continue;
 
                 Upsert(byName, BuildFromProperties(
@@ -98,7 +125,7 @@ public static class GameCharacterDiscovery
         IDictionary<string, GameAccountCharacter> byName)
     {
         var name = provider.GetCurrentCharacterName()?.Trim();
-        if (string.IsNullOrWhiteSpace(name))
+        if (!IsPlausibleCharacterName(name))
             return;
 
         IPropertyCollection? properties = null;
@@ -112,7 +139,7 @@ public static class GameCharacterDiscovery
         }
 
         Upsert(byName, BuildFromProperties(
-            name,
+            name!,
             properties,
             provider.GetCurrentCharacterId() is ulong id and > 0 ? id : null,
             provider.GetServerName()?.Trim()));
@@ -145,17 +172,13 @@ public static class GameCharacterDiscovery
             foreach (var dir in Directory.EnumerateDirectories(accountFolder))
             {
                 var name = Path.GetFileName(dir)?.Trim();
-                if (string.IsNullOrWhiteSpace(name))
+                if (!IsPlausibleCharacterName(name))
                     continue;
 
-                if (name.Length >= 40 && name.All(static c =>
-                        c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F')))
-                    continue;
-
-                SplitDisplayName(name, out var given, out var surname);
+                SplitDisplayName(name!, out var given, out var surname);
                 Upsert(byName, new GameAccountCharacter
                 {
-                    Name = name,
+                    Name = name!,
                     GivenName = given,
                     Surname = surname,
                     Server = server
@@ -196,7 +219,10 @@ public static class GameCharacterDiscovery
         };
     }
 
-    private static IReadOnlyList<DdoTrackerClassLevel> ReadClasses(IPropertyCollection? properties)
+    /// <summary>
+    /// Reads up to three class levels from a character property bag (highest first).
+    /// </summary>
+    public static IReadOnlyList<DdoTrackerClassLevel> ReadClasses(IPropertyCollection? properties)
     {
         if (properties == null)
             return Array.Empty<DdoTrackerClassLevel>();

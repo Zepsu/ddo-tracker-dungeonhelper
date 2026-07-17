@@ -90,10 +90,15 @@ public sealed class DdoTrackerSettingsStore
                     Difficulty = item.Difficulty,
                     Setting = item.Setting,
                     DurationSeconds = item.DurationSeconds,
+                    XpEarned = item.XpEarned,
                     CompletedAtUtc = item.CompletedAtUtc,
                     QueuedAtUtc = item.QueuedAtUtc,
                     Attempts = item.Attempts
                 })
+                .ToList(),
+            PromotedLiveCharacterIds = source.PromotedLiveCharacterIds
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList()
         };
     }

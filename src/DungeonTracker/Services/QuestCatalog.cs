@@ -230,30 +230,50 @@ public sealed class QuestCatalog
         return QuestLevelResolver.InferQuestTier(xpHeroic, xpEpic, xpLegendary, characterLevel);
     }
 
+    /// <summary>
+    /// Upper bound on plausible VIP / first-timer / favor multipliers versus catalog Elite XP.
+    /// Measured awards above this are treated as Reaper (reaper XP sits on top of Elite).
+    /// </summary>
+    private const double MaxPlausibleNonReaperXpMultiplier = 2.75;
+
     public string? InferRunDifficultyFromXp(
         string questName,
         long xpHeroic,
         long xpEpic,
         long xpLegendary,
-        int characterLevel = 0)
+        int characterLevel = 0,
+        string? runDifficulty = null)
     {
-        var questTier = QuestLevelResolver.InferQuestTier(xpHeroic, xpEpic, xpLegendary, characterLevel);
+        // Prefer portal/remake labels (e.g. Epic Reaper) over XP-bucket guesses so dual-tier
+        // quests resolve against the Epic/Legendary catalog row, not the Heroic default.
+        var questTier = ResolveQuestTier(
+            questName,
+            xpHeroic,
+            xpEpic,
+            xpLegendary,
+            characterLevel,
+            runDifficulty);
         var entry = FindEntry(questName, questTier);
         if (entry == null)
             return null;
 
+        // Use the remake bucket when present; otherwise total adventure XP still compares
+        // against the tier row selected above (portal may say Epic while counters lag).
         var xp = xpLegendary > 0 ? xpLegendary : xpEpic > 0 ? xpEpic : xpHeroic;
         if (xp <= 0)
             return null;
 
+        var eliteXp = entry.EliteXp ?? 0;
+
+        // Exclude Reaper from absolute matching — it shares Elite catalog XP, so a base Elite
+        // award would otherwise be ambiguous. Reaper is detected via the oversize-XP path below.
         var candidates = new (string Label, int Value)[]
         {
             ("Solo", entry.SoloXp ?? 0),
             ("Casual", entry.SoloXp ?? 0),
             ("Normal", entry.NormalXp ?? 0),
             ("Hard", entry.HardXp ?? 0),
-            ("Elite", entry.EliteXp ?? 0),
-            ("Reaper", entry.EliteXp ?? 0)
+            ("Elite", eliteXp)
         }.Where(candidate => candidate.Value > 0).ToList();
 
         if (candidates.Count == 0)
@@ -267,7 +287,12 @@ public sealed class QuestCatalog
 
         var absoluteTolerance = Math.Max(50, (int)(absolute.Value * 0.12));
         if (absolute.Delta <= absoluteTolerance)
-            return absolute.Label;
+            return FormatInferredSettingLabel(absolute.Label, questTier);
+
+        // Reaper awards are Elite-based plus reaper bonus — typically far above VIP-scaled Elite.
+        // Without this, the VIP median-ratio path below always picks Hard (middle of N/H/E).
+        if (eliteXp > 0 && xp > eliteXp * MaxPlausibleNonReaperXpMultiplier)
+            return FormatInferredSettingLabel("Reaper", questTier);
 
         // VIP / first-timer bonuses scale all settings equally. Use the setting whose
         // xp/catalogXp ratio is closest to the median ratio across Normal/Hard/Elite.
@@ -293,16 +318,53 @@ public sealed class QuestCatalog
             .First();
 
         // VIP / first-timer scale all settings equally — the median-ratio setting is the match.
-        return bestScaled.Label;
+        return FormatInferredSettingLabel(bestScaled.Label, questTier);
     }
 
-    public int? TryGetReferenceXp(string questName, string difficulty)
+    private static string FormatInferredSettingLabel(string setting, string questTier)
     {
-        var entry = FindEntry(questName);
-        if (entry == null)
+        if (string.IsNullOrWhiteSpace(setting))
+            return setting;
+
+        if (setting.Equals("Reaper", StringComparison.OrdinalIgnoreCase))
+        {
+            if (questTier.Equals("Epic", StringComparison.OrdinalIgnoreCase))
+                return "Epic Reaper";
+            if (questTier.Equals("Legendary", StringComparison.OrdinalIgnoreCase))
+                return "Legendary Reaper";
+            return "Reaper";
+        }
+
+        if (setting.Equals("Solo", StringComparison.OrdinalIgnoreCase))
+            return setting;
+
+        if (questTier.Equals("Epic", StringComparison.OrdinalIgnoreCase))
+        {
+            return setting.Equals("Normal", StringComparison.OrdinalIgnoreCase)
+                ? "Epic Normal"
+                : $"Epic {setting}";
+        }
+
+        if (questTier.Equals("Legendary", StringComparison.OrdinalIgnoreCase))
+        {
+            return setting.Equals("Normal", StringComparison.OrdinalIgnoreCase)
+                ? "Legendary Normal"
+                : $"Legendary {setting}";
+        }
+
+        return setting;
+    }
+
+    public int? TryGetReferenceXp(string questName, string difficulty, string? questTier = null)
+    {
+        if (string.IsNullOrWhiteSpace(difficulty))
             return null;
 
-        if (string.IsNullOrWhiteSpace(difficulty))
+        var tier = !string.IsNullOrWhiteSpace(questTier)
+            ? questTier
+            : TierFromDifficultyLabel(difficulty);
+        var entry = FindEntry(questName, tier);
+        if (entry == null)
             return null;
 
         var normalized = difficulty.Trim();
@@ -316,14 +378,33 @@ public sealed class QuestCatalog
             "Normal" => (entry.NormalXp ?? 0) > 0 ? entry.NormalXp : null,
             "Hard" => (entry.HardXp ?? 0) > 0 ? entry.HardXp : null,
             "Elite" or "Reaper" => (entry.EliteXp ?? 0) > 0 ? entry.EliteXp : null,
+            _ when normalized.Contains("Reaper", StringComparison.OrdinalIgnoreCase) =>
+                (entry.EliteXp ?? 0) > 0 ? entry.EliteXp : null,
             _ when normalized.Contains("Hard", StringComparison.OrdinalIgnoreCase) =>
                 (entry.HardXp ?? 0) > 0 ? entry.HardXp : null,
             _ when normalized.Contains("Elite", StringComparison.OrdinalIgnoreCase) =>
                 (entry.EliteXp ?? 0) > 0 ? entry.EliteXp : null,
+            _ when normalized.Contains("Casual", StringComparison.OrdinalIgnoreCase) =>
+                (entry.SoloXp ?? 0) > 0 ? entry.SoloXp : null,
             _ when normalized.Contains("Normal", StringComparison.OrdinalIgnoreCase) =>
                 (entry.NormalXp ?? 0) > 0 ? entry.NormalXp : null,
             _ => null
         };
+    }
+
+    /// <summary>
+    /// Extract Heroic/Epic/Legendary from a run label such as "Epic Reaper".
+    /// </summary>
+    public static string? TierFromDifficultyLabel(string? difficulty)
+    {
+        if (string.IsNullOrWhiteSpace(difficulty))
+            return null;
+
+        if (difficulty.Contains("Legendary", StringComparison.OrdinalIgnoreCase))
+            return "Legendary";
+        if (difficulty.Contains("Epic", StringComparison.OrdinalIgnoreCase))
+            return "Epic";
+        return null;
     }
 
     private static int TierPriority(string tier)
@@ -626,6 +707,15 @@ public sealed class QuestCatalog
 
     private static bool NamesMatch(string catalogName, string questName)
     {
-        return NormalizeQuestName(catalogName).Equals(NormalizeQuestName(questName), StringComparison.OrdinalIgnoreCase);
+        var left = NormalizeQuestName(catalogName);
+        var right = NormalizeQuestName(questName);
+        if (left.Equals(right, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // In-game titles sometimes include a leading "The" that the catalog omits (or vice versa).
+        static string StripLeadingThe(string value) =>
+            value.StartsWith("The ", StringComparison.OrdinalIgnoreCase) ? value[4..].Trim() : value;
+
+        return StripLeadingThe(left).Equals(StripLeadingThe(right), StringComparison.OrdinalIgnoreCase);
     }
 }
